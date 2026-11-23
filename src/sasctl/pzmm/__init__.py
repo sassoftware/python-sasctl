@@ -7,6 +7,7 @@ from .import_model import ImportModel
 from .mlflow_model import MLFlowModel
 from .model_parameters import ModelParameters
 from .pickle_model import PickleModel
+from .register import Register
 from .write_json_files import JSONFiles
 from .write_score_code import ScoreCode
 from .zip_model import ZipModel
