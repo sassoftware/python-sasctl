@@ -1,6 +1,7 @@
 # Copyright (c) 2021, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-from typing import Any, List
+from typing import Any, List, Optional
+import warnings
 import pandas as pd
 
 from sasctl import pzmm
@@ -20,6 +21,8 @@ class Register:
         training_data: pd.DataFrame,
         feature_columns: List[str],
         target_column: str,
+        project: str,
+        train_set: Optional[pd.DataFrame] = None,
 
     ) :
 
@@ -48,11 +51,20 @@ class Register:
             List of column names to be used as features for the model.
         target_column : str
             Name of the target column for the model.
+        project : str
+            Name of the project to which the model belongs.
+        train_set : pandas.DataFrame, optional
+            Training subset used for model input variables and score code. Defaults to training_data.
         
         Returns
         -------
         response : RestObj
             JSON response of the get_project() call to model repository service.
+
+        Raises
+        ------
+        UserWarning
+            If the training data upload reports a CAS status.
 
         """
 
@@ -60,9 +72,10 @@ class Register:
         model_files = PickleModel.pickle_trained_model(model_prefix=model_name,trained_model=model)
 
         # Write input variable mapping to dictionary.
-        model_files.update(JSONFiles.write_var_json(input_data=training_data[feature_columns], is_input=True))
+        input_data = (training_data if train_set is None else train_set)[feature_columns]
+        model_files.update(JSONFiles.write_var_json(input_data=input_data, is_input=True))
 
-        score_metrics = ["EM_CLASSIFICATION", "EM_EVENTPROBABILITY"]
+        score_metrics = ["EM_CLASSIFICATION", "EM_EVENTPROBABILITY"] #NOTE optional parameter, see below. 
 
         # Set output variables and assign an event threshold, then write output variable mapping. 
         # Do the example values i.e. A and 0.5 change for a binary classification model? 
@@ -70,8 +83,19 @@ class Register:
         model_files.update(JSONFiles.write_var_json(output_var, is_input=False))
 
         # Upload the training data to the SAS server and get the training table reference.
+        # If helper raises a duplicate-table warning, it will be caught and prevent the model import. 
         with current_session().as_swat() as conn:
-            training_table = JSONFiles.upload_training_data(conn, model_name, training_data, None)
+            # The helper reports any CAS status as a duplicate-table warning.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "error",
+                    message=r"A table with the name .* already exists in the specified caslib\.",
+                    category=UserWarning,
+                    module=r"sasctl\.pzmm\.write_json_files",
+                )
+                training_table = JSONFiles.upload_training_data(
+                    conn, model_name, training_data, None
+                )
 
         # Write model properties
         model_files.update(JSONFiles.write_model_properties_json(
@@ -79,7 +103,7 @@ class Register:
             # Target variable to make predictions about (BAD in this case)
             target_variable=target_column,
             # Possible values for the target variable (1 or 0 for binary classification of BAD)
-            target_values=["0", "1"], #NOTE accounted for as an optional parameter, default value of ["0", "1"].
+            target_values=["1", "0"], #NOTE accounted for as an optional parameter, default value of ["1", "0"], the ordering matters.
             model_desc="", #NOTE accounted for as an optional parameter {model_description}, default value is an empty string.
             model_algorithm="", #NOTE accounted for as an optional parameter {model_algorithm}, default value is an empty string.
             modeler="sasdemo", #NOTE accounted for as an optional parameter {model_author}, default value is authenticated user.
@@ -92,10 +116,12 @@ class Register:
         return ImportModel.import_model(
             model_files=model_files,
             model_prefix=model_name,
-            project=model_name, #NOTE project is and optional parameter {project} however, it is a required parameter for the import_model function call.
-            input_data=training_data[feature_columns], #TODO Need to confirm that 1. this value is correct. 2.generating missing values from the full dataset is OK. 
+            project=project, #NOTE confirmed with sophia, this should be manditory. 
+            input_data=input_data, #TODO Need to confirm that generating missing values from the full dataset is OK.
             predict_method=[model.predict_proba, [int, int]], #NOTE accounted for as an optional parameter {predict_method}, default value is "predict_proba".
             score_metrics=score_metrics, #NOTE accounted for as an optional parameters {event_classification_column} and {event_probability_column}, default values are EM_CLASSIFICATION and EM_EVENTPROBABILITY respectively.
             model_file_name=model_name + ".pickle",
             overwrite_model=True, #TODO probably don't want to overwrite existing models with the same name in production.
+            target_values=["0", "1"],
+            missing_values=True # Does the data include missing values? #NOTE accounted for as an optional parameter, default value of ["0", "1"], the ordering matters.
         )
