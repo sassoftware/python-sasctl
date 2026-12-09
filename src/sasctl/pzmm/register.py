@@ -1,7 +1,11 @@
 # Copyright (c) 2021, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-from typing import Any, List, Optional
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import warnings
+from typing import Any, List, Optional
+
 import pandas as pd
 
 from sasctl import pzmm
@@ -75,7 +79,9 @@ class Register:
         input_data = (training_data if train_set is None else train_set)[feature_columns]
         model_files.update(JSONFiles.write_var_json(input_data=input_data, is_input=True))
 
-        score_metrics = ["EM_CLASSIFICATION", "EM_EVENTPROBABILITY"] #NOTE optional parameter, see below. 
+       
+        score_metrics = ["EM_CLASSIFICATION", "EM_EVENTPROBABILITY"] #NOTE optional parameter, see below.
+        event_probability_variable = score_metrics[1]
 
         # Set output variables and assign an event threshold, then write output variable mapping. 
         # Do the example values i.e. A and 0.5 change for a binary classification model? 
@@ -98,7 +104,7 @@ class Register:
                 )
 
         # Write model properties
-        model_files.update(JSONFiles.write_model_properties_json(
+        model_properties = JSONFiles.write_model_properties_json(
             model_name=model_name,
             # Target variable to make predictions about (BAD in this case)
             target_variable=target_column,
@@ -106,12 +112,40 @@ class Register:
             target_values=["1", "0"], #NOTE accounted for as an optional parameter, default value of ["1", "0"], the ordering matters.
             model_desc="", #NOTE accounted for as an optional parameter {model_description}, default value is an empty string.
             model_algorithm="", #NOTE accounted for as an optional parameter {model_algorithm}, default value is an empty string.
-            modeler="sasdemo", #NOTE accounted for as an optional parameter {model_author}, default value is authenticated user.
+            modeler=current_session().username, #NOTE accounted for as an optional parameter {model_author}, default value is authenticated user.
             train_table=training_table, #TODO is the train_table the whole training dataset or just the train_set? 
-        ))
+        )
+
+        ## Replace the eventProbVar variable
+        ## Write model properties generates a default eventProbVar based on target_values, which is replaced with the actual event probability variable used in the model.
+        if model_properties is None:
+            raise RuntimeError("Model properties were not generated.")
+
+        model_properties_json = model_properties.get("ModelProperties.json")
+        if model_properties_json is None:
+            raise RuntimeError("ModelProperties.json was not generated.")
+
+        properties = json.loads(model_properties_json)
+        properties["eventProbVar"] = event_probability_variable
+        model_properties["ModelProperties.json"] = json.dumps(properties, indent=4)
+        model_files.update(model_properties)
 
         # Write model metadata to dictionary so that SAS Model Manager can identify all model files. 
         model_files.update(pzmm.JSONFiles.write_file_metadata_json(model_prefix=model_name))
+
+        # Create requirements from the in-memory pickle and score-code imports
+        # without writing model files into the caller's working directory.
+        with TemporaryDirectory() as model_directory:
+            for file_name, file_data in model_files.items():
+                if Path(file_name).suffix in {".pickle", ".pkl"}:
+                    (Path(model_directory) / Path(file_name).name).write_bytes(file_data)
+            (Path(model_directory) / "_score_imports.py").write_text(
+                "import pandas\nimport numpy\n"
+            )
+            requirements = JSONFiles.create_requirements_json(
+                model_path=model_directory
+            )
+        model_files["requirements.json"] = json.dumps(requirements, indent=4)
         
         return ImportModel.import_model(
             model_files=model_files,
@@ -125,3 +159,5 @@ class Register:
             target_values=["0", "1"],
             missing_values=True # Does the data include missing values? #NOTE accounted for as an optional parameter, default value of ["0", "1"], the ordering matters.
         )
+
+    
